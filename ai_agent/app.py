@@ -19,8 +19,8 @@ import uuid
 
 import streamlit as st
 
-from agent import FEATURE_STORE, ask, build_agent, classify_document, run_by_id
-from fraud_tool import classify_features, features_from_path, load_bundle
+from agent import FEATURE_STORE, ask, build_agent, remember, verify_once
+from fraud_tool import classify_features, features_from_path, load_bundle, log_result
 
 st.set_page_config(page_title="ID Document Verification", page_icon="🪪", layout="centered")
 
@@ -39,7 +39,7 @@ ss.setdefault("upload_key", 0)                     # bump to clear the uploader
 @st.cache_resource
 def get_agent(model_name):
     # the agent keeps a separate memory per thread_id, so each browser session has its own conversation
-    return build_agent(model_name, tool_fn=classify_document)
+    return build_agent(model_name)   # follow-up chat: usage tool only, documents are verified below
 
 
 def save_upload(uploaded):
@@ -83,8 +83,15 @@ def show_message(msg):
             with st.expander("How the agent got this"):
                 for s in msg["steps"]:
                     st.write(s)
-                if msg.get("result"):
-                    st.json(msg["result"])
+                res = msg.get("result") or {}
+                if res.get("top_features"):
+                    st.write("**Top features behind this score (developer view)**")
+                    st.table([{"feature": f["name"], "value": f["value"], "contribution": f["contribution"],
+                               "meaning": f["tech"]} for f in res["top_features"]])
+                if res.get("reason_technical"):
+                    st.caption(res["reason_technical"])
+                if res:
+                    st.json(res)
 
 
 # ---------------- sidebar ----------------
@@ -102,55 +109,70 @@ with st.sidebar:
         st.error("fraud_model_v2.joblib not found. Put it next to app.py (see README step 1).")
         st.stop()
     st.divider()
+    st.caption("New conversation clears the chat. Every checked document stays in the log, so the agent "
+               "can still look it up by name.")
     if st.button("🗑️ New conversation", width="stretch"):
         ss.thread_id, ss.chat = uuid.uuid4().hex[:8], []   # new thread = fresh memory
         st.rerun()
 
 # ---------------- main page ----------------
 st.title("🪪 ID Document Verification")
-st.write("Upload a passport, driver's license or national ID. Then ask follow-up questions below: "
-         "the agent remembers this conversation.")
+st.write("Upload one or more passports, driver's licenses or national IDs. Then ask follow-up questions "
+         "below: the agent remembers this conversation, and the usage log keeps every document checked.")
 
 with st.container(border=True):
-    uploaded = st.file_uploader("Document image", type=["jpg", "jpeg", "png", "pdf"],
-                                key=f"upload_{ss.upload_key}")
-    verify = st.button("Verify document", type="primary", width="stretch", disabled=uploaded is None)
+    uploads = st.file_uploader("Document images (you can select several)", type=["jpg", "jpeg", "png", "pdf"],
+                               accept_multiple_files=True, key=f"upload_{ss.upload_key}")
+    verify = st.button(f"Verify {len(uploads)} document{'s' if len(uploads) != 1 else ''}" if uploads
+                       else "Verify documents", type="primary", width="stretch", disabled=not uploads)
 
 for msg in ss.chat:
     show_message(msg)
 
-# ---------- a new document: DJ's synchronous flow ----------
-if verify and uploaded is not None:
-    path = save_upload(uploaded)
-    ss.chat.append({"role": "user", "content": f"Uploaded **{uploaded.name}**", "image": path})
-    steps = ["**Step 1** Upload received"]
-    with st.spinner("Verifying document..."):
-        t0 = time.time()
-        feats, err = features_from_path(path)          # STEP 2: features first, synchronously
-        if err:
-            ss.chat.append({"role": "assistant", "content": err})
-            ss.upload_key += 1
-            st.rerun()
-        steps.append(f"**Step 2** Extracted {feats.shape[1]} features ({time.time() - t0:.1f}s)")
-        doc_id = uuid.uuid4().hex[:8]
-        FEATURE_STORE[doc_id] = (feats, uploaded.name)  # kept so follow-ups can re-check it
+# ---------- a new document: DJ's synchronous flow, one LLM call ----------
+if verify and uploads:
+    for i, uploaded in enumerate(uploads, 1):          # one document at a time, same flow for each
+        path = save_upload(uploaded)
+        ss.chat.append({"role": "user", "content": f"Uploaded **{uploaded.name}**", "image": path})
+        steps, timing = ["**Step 1** Upload received"], {}
+        with st.spinner(f"Verifying {uploaded.name} ({i}/{len(uploads)})..."):
+            t0 = time.perf_counter()
+            feats, err = features_from_path(path)          # STEP 2: features first, synchronously
+            timing["features"] = round(time.perf_counter() - t0, 3)
+            if err:
+                ss.chat.append({"role": "assistant", "content": f"**{uploaded.name}**: {err}"})
+                continue
+            steps.append(f"**Step 2** Extracted {feats.shape[1]} features ({timing['features']:.2f}s)")
+            doc_id = uuid.uuid4().hex[:8]
+            FEATURE_STORE[doc_id] = (feats, uploaded.name)  # kept so follow-ups can re-check it
 
-        answer, result = None, None
-        if use_llm:                                      # STEPS 3-6 through the agent
-            t0 = time.time()
-            try:
-                answer, result = run_by_id(get_agent(model_name), doc_id, uploaded.name, ss.thread_id)
-                steps.append(f"**Step 3** Agent orchestrator ({model_name}) received the document")
-                steps.append(f"**Step 4–5** LLM called the classifier tool ({time.time() - t0:.1f}s)"
-                             if result else "⚠️ The LLM answered without calling the classifier tool")
-            except Exception as e:  # Ollama not running, model not pulled, etc.
-                steps.append(f"⚠️ LLM unavailable ({type(e).__name__}); used the classifier directly")
-        if result is None:                               # fallback / LLM off: steps 5-6 directly
-            result = classify_features(feats, uploaded.name)
-            steps.append("**Step 5** Classifier called directly")
-        steps.append("**Step 6** Decision made")
-    ss.chat.append({"role": "assistant", "content": answer, "result": result, "steps": steps})
-    ss.upload_key += 1                                   # clear the uploader for the next document
+            result = classify_features(feats, uploaded.name)  # STEP 5: classifier (no image goes to the LLM)
+            timing["model"] = result.get("timing_s", {}).get("model", 0)
+            steps.append(f"**Step 5** Classifier scored the document ({timing['model']:.3f}s)")
+
+            answer = None
+            if use_llm and "error" not in result:           # STEPS 3-4 + 6: one LLM call (item 4)
+                try:
+                    llm_out, metrics = verify_once(model_name, result)
+                    timing["llm"] = metrics["llm_s"]
+                    steps.append(f"**Step 6** One LLM call ({model_name}): {metrics['llm_s']:.2f}s, "
+                                 f"{metrics['input_tokens']} input / {metrics['output_tokens']} output tokens")
+                    if not llm_out["decision_checked"]:
+                        steps.append(f"⚠️ The LLM said {llm_out['llm_decision'] or 'nothing'}; the threshold check "
+                                     f"says {llm_out['decision']}, so the checked decision is shown")
+                    answer = llm_out.get("reason_user", "")
+                    result["reason_user"] = answer
+                    result["reason_technical"] = llm_out.get("reason_technical", "")
+                    remember(get_agent(model_name), ss.thread_id, uploaded.name, result, llm_out)
+                except Exception as e:  # Ollama not running, model not pulled, etc.
+                    steps.append(f"⚠️ LLM unavailable ({type(e).__name__}); showing the classifier result only")
+            total = sum(timing.values())
+            steps.append(f"**Timing** features {timing['features']:.2f}s · model {timing['model']:.3f}s · "
+                         f"LLM {timing.get('llm', 0):.2f}s · total {total:.2f}s")
+            log_result(result, timing)                       # item 5: usage log
+        ss.chat.append({"role": "assistant", "content": answer, "result": result, "steps": steps})
+
+    ss.upload_key += 1                                   # clear the uploader
     st.rerun()
 
 # ---------- follow-up questions: same thread_id = the agent remembers ----------
@@ -162,8 +184,9 @@ if question:
         try:
             answer, results = ask(get_agent(model_name), question, ss.thread_id)
             msg = {"role": "assistant", "content": answer}
-            if results:                                  # the agent re-checked a document
-                msg["result"] = results[-1]
+            docs = [r for r in results if "decision" in r]   # usage-tool results are not document results
+            if docs:
+                msg["result"] = docs[-1]
         except Exception as e:
             msg = {"role": "assistant", "content": f"⚠️ The LLM isn't reachable ({type(e).__name__}). "
                                                    "Open the Ollama app and try again."}

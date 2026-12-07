@@ -25,30 +25,94 @@ import os
 import time
 
 from langchain.agents import create_agent
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_ollama import ChatOllama
 from langgraph.checkpoint.memory import InMemorySaver
 
-from fraud_tool import classify_features, infer
+from fraud_tool import classify_features, decide, document_details, infer, load_bundle, log_result, usage_summary
 
-# DJ: the system prompt gives the agent its "role, goal or mission"
-SYSTEM_PROMPT = """You are an identity-document verification agent in a telecom customer-onboarding flow.
+# DJ: the system prompt gives the agent its "role, goal or mission".
+# Item 3: the decision thresholds are written into the LLM's context, so it reasons from them.
+def system_prompt():
+    b = load_bundle()
+    return f"""You are an identity-document verification agent in a telecom customer-onboarding flow.
 
-When the user gives you a NEW document (a file path or a document_id), call your verification tool exactly
-once for it. Never guess a result. After the tool call, reply in this format:
-Decision: <APPROVE, HUMAN_REVIEW or REJECT, copied exactly from the tool>
-Probability fake: <number from the tool>
-Reason: <one or two sentences based only on the tool result and its thresholds>
+Decision rule (from our tests on 960 documents, approved by our advisor):
+- probability_fake below {b['t_approve']:.3f}: APPROVE
+- probability_fake from {b['t_approve']:.3f} to {b['t_reject']:.3f}: HUMAN_REVIEW
+- probability_fake above {b['t_reject']:.3f}: REJECT
 
-For follow-up questions (for example "why?", "what was the probability?", "compare the two documents",
-"how many have I checked?"), answer from the earlier tool results in this conversation. Do not call the
-tool again unless the user gives a new document or explicitly asks to re-check one.
+Documents are verified before you see them; their results are already in this conversation.
+For follow-up questions ("why?", "what was the probability?", "compare the two documents"), answer from
+those earlier results. Never invent a document_id.
 
-Rules: you cannot see the images, so never describe their contents. Only use numbers that appear in tool
-results. A probability below the approve threshold is low; above the reject threshold is high; in between
-means it is borderline and a person should check it. If the tool returns an error, ask the customer to
-re-upload a clear JPG or PNG photo of the document."""
+For ANY question about how many documents were checked, or which ones (names, decisions, times), call
+documents_checked. It reads the permanent log, which also includes documents from earlier conversations.
+Use minutes=60 for "the last hour", minutes=5 for "the last 5 minutes", and minutes=1440 for "today" or
+"so far".
+
+If the user asks about a document that is not in this conversation (for example one checked before a new
+conversation started), call earlier_document with its file name, or call documents_checked first to find it.
+
+Rules: you cannot see the images. Only use numbers that appear in tool results. When explaining a result, use
+the top features: describe what looked unusual, never guess a physical cause (such as a stain or damage).
+If a tool returns an error, ask the customer to re-upload a clear JPG or PNG photo of the document."""
+
+
+# Item 4: one LLM call per new document. The classifier already ran in code, so the LLM gets the
+# probability, thresholds and top features and returns everything in one JSON answer.
+VERIFY_PROMPT = """You check identity documents. You get a JSON result from a fraud classifier.
+Apply this decision rule to probability_fake:
+- below approve_below: APPROVE
+- from approve_below to reject_above: HUMAN_REVIEW
+- above reject_above: REJECT
+
+Reply with JSON only, with these keys:
+"decision": "APPROVE", "HUMAN_REVIEW" or "REJECT"
+"reason_user": one or two plain sentences for the customer service agent.
+  If the decision is APPROVE: say no strong signs of editing were found. Do not list problems.
+  If HUMAN_REVIEW or REJECT: describe what looked unusual, using the "user" text of the top features.
+  Never guess a physical cause and never mention feature names.
+"reason_technical": one or two sentences for developers that name the top features and their contributions.
+Only use numbers that appear in the input."""
+
+
+def verify_once(model_name, result):
+    """One LLM call -> (answer dict, Ollama metrics). The code's decision is a check:
+    if the LLM applies the thresholds wrongly, the code's decision is used and the mismatch is flagged."""
+    llm = ChatOllama(model=model_name, temperature=0, format="json")
+    payload = {k: result[k] for k in ("probability_fake", "thresholds", "top_features")}
+    payload["top_features"] = [{"user": f["user"], "name": f["name"], "contribution": f["contribution"]}
+                               for f in result["top_features"]]
+    t0 = time.perf_counter()
+    msg = llm.invoke([("system", VERIFY_PROMPT), ("human", json.dumps(payload))])
+    llm_s = time.perf_counter() - t0
+    try:
+        out = json.loads(msg.content)
+    except (TypeError, ValueError):
+        out = {}
+    code_decision = result["decision"]
+    llm_decision = str(out.get("decision", "")).upper()
+    out["llm_decision"] = llm_decision
+    out["decision"] = code_decision
+    out["decision_checked"] = llm_decision == code_decision      # False = LLM misapplied the thresholds
+    meta = msg.response_metadata or {}
+    metrics = {"llm_s": round(llm_s, 3),
+               "ollama_total_s": round(meta.get("total_duration", 0) / 1e9, 3),
+               "input_tokens": meta.get("prompt_eval_count"), "output_tokens": meta.get("eval_count")}
+    return out, metrics
+
+
+def remember(agent, thread_id, name, result, answer):
+    """Put a single-call verification into the chat agent's memory, so follow-up questions still work."""
+    summary = {"file": name, "decision": answer["decision"], "probability_fake": result["probability_fake"],
+               "top_features": [f["user"] for f in result["top_features"]],
+               "reason": answer.get("reason_user", "")}
+    agent.update_state({"configurable": {"thread_id": thread_id}},
+                       {"messages": [HumanMessage(f"A customer uploaded '{name}'. Verify it."),
+                                     AIMessage(json.dumps(summary))]})
+
 
 # STEP 2 -> STEP 5 hand-off for the GUI: the app extracts features first and stores them here,
 # so the LLM only passes a short document id instead of 295 numbers.
@@ -68,6 +132,25 @@ def classify_document(document_id: str) -> str:
     return json.dumps(classify_features(feats, name))
 
 
+# Item 5: usage questions ("how many documents in the last hour?") come from our own log.
+@tool
+def documents_checked(minutes: int = 60) -> str:
+    """Count and list the documents checked in the last `minutes` minutes: total, count by decision,
+    average time per document, and the most recent documents (file name, decision, time). Use for questions
+    like 'how many documents were checked in the last hour?' or 'which documents did we check?'."""
+    return json.dumps(usage_summary(int(minutes)))
+
+
+# Long-term memory: details of any earlier document, also from previous conversations.
+@tool
+def earlier_document(file_name: str) -> str:
+    """Look up the saved result of an earlier document by (part of) its file name, also from previous
+    conversations: decision, probability, top features and the explanation. Use for 'why was <file> flagged?'
+    when that document is not in the current conversation."""
+    hits = document_details(file_name)
+    return json.dumps(hits if hits else {"error": f"No saved document matching '{file_name}'."})
+
+
 # STEP 4 -> STEP 5 (command-line version): DJ's other option, feature extraction inside the tool.
 @tool
 def check_document(path: str) -> str:
@@ -80,9 +163,12 @@ def check_document(path: str) -> str:
 # STEP 3: the agent orchestrator. Same as DJ's example: get a reference to the LLM, then pass it
 # to create_agent with our tool. Ollama instead of Gemini (free, runs locally).
 # The checkpointer is the agent's MEMORY: it stores each conversation (thread_id) between calls.
-def build_agent(model_name, tool_fn=check_document):
+def build_agent(model_name, tool_fn=None):
+    """GUI: tool_fn=None -> follow-up agent with only the usage tool (documents are verified before the chat).
+    Command line: pass check_document so the agent can verify file paths itself."""
     llm = ChatOllama(model=model_name, temperature=0)  # temperature 0 = same answer every time
-    return create_agent(model=llm, tools=[tool_fn], system_prompt=SYSTEM_PROMPT,
+    tools = [documents_checked, earlier_document] + ([tool_fn] if tool_fn else [])
+    return create_agent(model=llm, tools=tools, system_prompt=system_prompt(),
                         checkpointer=InMemorySaver())
 
 
@@ -105,7 +191,10 @@ def ask(agent, text, thread_id="default"):
 
 # STEPS 3-6 for one document, by file path (command line).
 def run(agent, path, thread_id="default"):
-    return ask(agent, f"A customer uploaded this document: {path}. Verify it.", thread_id)[0]
+    answer, results = ask(agent, f"A customer uploaded this document: {path}. Verify it.", thread_id)
+    if results:
+        log_result(results[-1], results[-1].get("timing_s"))
+    return answer
 
 
 # STEPS 3-6 for one document whose features the GUI already extracted (synchronous call).
@@ -151,7 +240,7 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="llama3.1", help="Ollama model that supports tool calling")
     args = ap.parse_args()
 
-    agent = build_agent(args.model)
+    agent = build_agent(args.model, tool_fn=check_document)
     for p in args.paths:
         print(f"\n=== {p} ===")
         print(run(agent, p))

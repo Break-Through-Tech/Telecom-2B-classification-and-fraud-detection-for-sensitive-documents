@@ -12,12 +12,15 @@ import os
 import random
 import sys
 import tempfile
+import time
+from datetime import datetime, timedelta
 
 import cv2
 import joblib
 import numpy as np
 
 from fraud_features import extract_features
+from feature_info import top_features
 
 BUNDLE_PATH = os.environ.get("FRAUD_MODEL", "fraud_model_v2.joblib")
 _bundle = None
@@ -27,6 +30,8 @@ _bundle = None
 # Set ADD_TRAINING_NOISE=0 only for files that already have it (e.g. images from final_sample/).
 ADD_TRAINING_NOISE = os.environ.get("ADD_TRAINING_NOISE", "1") == "1"
 SEED = 42
+USAGE_LOG = os.environ.get("USAGE_LOG", "usage_log.csv")   # one row per checked document (item 5)
+DETAIL_LOG = os.environ.get("DETAIL_LOG", "results_log.jsonl")  # full result per document, kept across conversations
 
 
 def apply_capture_variation(image, source_id, seed=SEED):
@@ -90,19 +95,74 @@ def features_from_path(path):
 
 # STEP 5b + 6 (DJ's flow): invoke the team's trained classifier on extracted features,
 # then turn the probability into a decision.
-def classify_features(feats, name="document"):
+def classify_features(feats, name="document", k=3):
     b = load_bundle()   # the model + thresholds saved by the notebook export cell
     if feats.shape[1] != b["n_features"]:
         return {"file": name, "error": f"Expected {b['n_features']} features, got {feats.shape[1]}. "
                                        "fraud_features.py does not match the notebook."}
+    t0 = time.perf_counter()
     p_fake = float(b["model"].predict_proba(feats)[0, 1])
+    model_s = time.perf_counter() - t0
     return {
         "file": name,
-        "decision": decide(p_fake, b["t_approve"], b["t_reject"]),
+        "decision": decide(p_fake, b["t_approve"], b["t_reject"]),   # the code's decision (used as a check)
         "probability_fake": round(p_fake, 3),
         "thresholds": {"approve_below": round(b["t_approve"], 3), "reject_above": round(b["t_reject"], 3)},
+        "top_features": top_features(b["model"], feats, k),          # item 6: why this score
         "model": b["model_name"],
+        "timing_s": {"model": round(model_s, 4)},
     }
+
+
+# Item 5: our own usage log. Ollama only reports per-request timing and tokens, not documents processed.
+def log_result(result, timing_s=None):
+    new_file = not os.path.isfile(USAGE_LOG)
+    with open(USAGE_LOG, "a", encoding="utf-8") as f:
+        if new_file:
+            f.write("timestamp,file,decision,probability_fake,total_s\n")
+        total = round(sum((timing_s or {}).values()), 3)
+        name = str(result.get("file", "")).replace(",", " ")
+        f.write(f"{datetime.now().isoformat(timespec='seconds')},{name},"
+                f"{result.get('decision', 'ERROR')},{result.get('probability_fake', '')},{total}\n")
+    # long-term memory: the full result, so later conversations can explain an earlier document
+    keep = {k: result.get(k) for k in ("file", "decision", "probability_fake", "thresholds", "reason_user",
+                                       "reason_technical")}
+    keep["top_features"] = [{"user": t["user"], "name": t["name"], "contribution": t["contribution"]}
+                            for t in result.get("top_features", [])]
+    keep["time"] = datetime.now().isoformat(timespec="seconds")
+    with open(DETAIL_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(keep) + "\n")
+
+
+def document_details(name_part, limit=3):
+    """Earlier results whose file name contains `name_part` (case-insensitive), newest first."""
+    if not os.path.isfile(DETAIL_LOG):
+        return []
+    with open(DETAIL_LOG, encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    hits = [r for r in rows if name_part.lower() in str(r.get("file", "")).lower()]
+    return hits[::-1][:limit]
+
+
+def usage_summary(minutes=60):
+    """Documents checked in the last `minutes`, by decision, plus average processing time."""
+    if not os.path.isfile(USAGE_LOG):
+        return {"minutes": minutes, "documents": 0}
+    since = datetime.now() - timedelta(minutes=minutes)
+    rows = []
+    with open(USAGE_LOG, encoding="utf-8") as f:
+        next(f)
+        for line in f:
+            ts, name, decision, p, total = line.rstrip("\n").split(",")
+            if datetime.fromisoformat(ts) >= since:
+                rows.append((decision, float(total or 0), ts, name, p))
+    by = {}
+    for r in rows:
+        by[r[0]] = by.get(r[0], 0) + 1
+    return {"minutes": minutes, "documents": len(rows), "by_decision": by,
+            "avg_seconds_per_document": round(sum(r[1] for r in rows) / len(rows), 2) if rows else None,
+            "list": [{"time": r[2], "file": r[3], "decision": r[0], "probability_fake": r[4]}
+                     for r in rows[-20:]]}       # the 20 most recent, so the agent can name them
 
 
 # STEP 5 (DJ's flow): the full "infer" method, image path in -> decision out.
@@ -110,10 +170,13 @@ def classify_features(feats, name="document"):
 #      and then invoke ... your model".
 def infer(path):
     """Return a dict with the decision and probability of fake for one document image."""
+    t0 = time.perf_counter()
     feats, err = features_from_path(path)
     if err:
         return {"file": path, "error": err}
-    return classify_features(feats, os.path.basename(path))
+    result = classify_features(feats, os.path.basename(path))
+    result.setdefault("timing_s", {})["features"] = round(time.perf_counter() - t0, 3)
+    return result
 
 
 if __name__ == "__main__":

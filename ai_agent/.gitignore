@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 uploads/
+usage_log.csv
+results_log.jsonl
