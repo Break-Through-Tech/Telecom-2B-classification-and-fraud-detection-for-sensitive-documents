@@ -22,7 +22,10 @@ import numpy as np
 from fraud_features import extract_features
 from feature_info import top_features
 
-BUNDLE_PATH = os.environ.get("FRAUD_MODEL", "fraud_model_v2.joblib")
+# Paths are relative to this folder, so the agent works from any working directory
+# (e.g. `streamlit run ai_agent/app.py` from the repo root).
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUNDLE_PATH = os.environ.get("FRAUD_MODEL", os.path.join(HERE, "fraud_model_v2.joblib"))
 _bundle = None
 
 # Every training image (genuine and fake) had camera-style noise added (notebook section 4.1),
@@ -30,8 +33,8 @@ _bundle = None
 # Set ADD_TRAINING_NOISE=0 only for files that already have it (e.g. images from final_sample/).
 ADD_TRAINING_NOISE = os.environ.get("ADD_TRAINING_NOISE", "1") == "1"
 SEED = 42
-USAGE_LOG = os.environ.get("USAGE_LOG", "usage_log.csv")   # one row per checked document (item 5)
-DETAIL_LOG = os.environ.get("DETAIL_LOG", "results_log.jsonl")  # full result per document, kept across conversations
+USAGE_LOG = os.environ.get("USAGE_LOG", os.path.join(HERE, "usage_log.csv"))   # one row per checked document (item 5)
+DETAIL_LOG = os.environ.get("DETAIL_LOG", os.path.join(HERE, "results_log.jsonl"))  # full result per document, kept across conversations
 
 
 def apply_capture_variation(image, source_id, seed=SEED):
@@ -116,7 +119,7 @@ def classify_features(feats, name="document", k=3):
 
 # Item 5: our own usage log. Ollama only reports per-request timing and tokens, not documents processed.
 def log_result(result, timing_s=None):
-    new_file = not os.path.isfile(USAGE_LOG)
+    new_file = not os.path.isfile(USAGE_LOG) or os.path.getsize(USAGE_LOG) == 0   # write the header once
     with open(USAGE_LOG, "a", encoding="utf-8") as f:
         if new_file:
             f.write("timestamp,file,decision,probability_fake,total_s\n")
@@ -151,9 +154,12 @@ def usage_summary(minutes=60):
     since = datetime.now() - timedelta(minutes=minutes)
     rows = []
     with open(USAGE_LOG, encoding="utf-8") as f:
-        next(f)
+        next(f, None)                               # header (an empty file has none)
         for line in f:
-            ts, name, decision, p, total = line.rstrip("\n").split(",")
+            parts = line.rstrip("\n").split(",")
+            if len(parts) != 5:                     # skip a damaged line instead of crashing the chat
+                continue
+            ts, name, decision, p, total = parts
             if datetime.fromisoformat(ts) >= since:
                 rows.append((decision, float(total or 0), ts, name, p))
     by = {}

@@ -19,7 +19,7 @@ import uuid
 
 import streamlit as st
 
-from agent import FEATURE_STORE, ask, build_agent, remember, verify_once
+from agent import FEATURE_STORE, ask, build_agent, code_reason, code_reason_technical, remember, verify_once
 from fraud_tool import classify_features, features_from_path, load_bundle, log_result
 
 st.set_page_config(page_title="ID Document Verification", page_icon="🪪", layout="centered")
@@ -159,13 +159,19 @@ if verify and uploads:
                                  f"{metrics['input_tokens']} input / {metrics['output_tokens']} output tokens")
                     if not llm_out["decision_checked"]:
                         steps.append(f"⚠️ The LLM said {llm_out['llm_decision'] or 'nothing'}; the threshold check "
-                                     f"says {llm_out['decision']}, so the checked decision is shown")
+                                     f"says {llm_out['decision']}, so the checked decision and a matching "
+                                     "explanation are shown")
                     answer = llm_out.get("reason_user", "")
                     result["reason_user"] = answer
                     result["reason_technical"] = llm_out.get("reason_technical", "")
                     remember(get_agent(model_name), ss.thread_id, uploaded.name, result, llm_out)
                 except Exception as e:  # Ollama not running, model not pulled, etc.
-                    steps.append(f"⚠️ LLM unavailable ({type(e).__name__}); showing the classifier result only")
+                    steps.append(f"⚠️ LLM unavailable ({type(e).__name__}); showing the classifier result "
+                                 "with an explanation built in code")
+            if answer is None and "error" not in result:    # LLM off or unreachable: still explain the result
+                answer = code_reason(result)
+                result["reason_user"] = answer
+                result["reason_technical"] = code_reason_technical(result)
             total = sum(timing.values())
             steps.append(f"**Timing** features {timing['features']:.2f}s · model {timing['model']:.3f}s · "
                          f"LLM {timing.get('llm', 0):.2f}s · total {total:.2f}s")

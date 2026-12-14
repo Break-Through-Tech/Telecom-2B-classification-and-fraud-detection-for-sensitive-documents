@@ -128,6 +128,69 @@ ROC-AUC is 0.99. At 0.2 the confusion matrix is 114 genuine passed, 6 false alar
 
 ---
 
+## 🤖 AI Agent
+
+The agent in `ai_agent/` puts the classifier into a verification workflow. A customer service agent uploads a document in a Streamlit page and gets **APPROVE**, **HUMAN_REVIEW** or **REJECT**, a plain-language reason, and a chat box for follow-up questions. It runs entirely on a laptop with LangChain and a local Ollama LLM (llama3.1), so ID images never leave the machine.
+
+**How it works (one synchronous call per document):**
+
+```
+upload -> 295 features -> LightGBM p(fake) + top 3 features -> thresholds decide -> one LLM call explains -> decision + reason
+                                                                                          -> follow-up chat with memory
+```
+
+1. **Upload:** one or several JPG, PNG or PDF files (a PDF's first page is converted to an image)
+2. **Features:** the notebook's 295 features (`fraud_features.py`), after adding the same camera-style noise used in training, since clean uploads were otherwise scored as fake
+3. **Classifier:** the exported LightGBM bundle returns p(fake) and the 3 features that pushed this document most toward "fake" (LightGBM's per-document contributions)
+4. **Decision in code:** APPROVE if p(fake) < 0.057, REJECT if p(fake) > 0.718, HUMAN_REVIEW in between
+5. **One LLM call:** the LLM gets the probability, the thresholds and the top features, applies the rule and writes one reason for the customer service agent and one for developers. The code checks the LLM's decision against the thresholds. If they differ, the code's decision is shown with a matching explanation and the mismatch is flagged
+6. **Memory:** each result is added to the conversation memory (LangGraph checkpointer, one thread per browser session), so "Why was it flagged?" and "Which one was more suspicious?" work. A usage log (`usage_log.csv`, `results_log.jsonl`) keeps every document checked, so the agent can answer "How many documents were checked in the last hour?" and look up documents from earlier conversations
+
+**Results:**
+- **Thresholds:** chosen on out-of-fold predictions for the 960 development images (notebook section 10) so that at most 1% of genuine documents are auto-rejected and at most 2% of fakes are auto-approved. Everything in between goes to a person
+- **Speed (laptop, llama3.1 on Ollama):** feature extraction and the classifier take under a second per document. The full flow took 36 to 54 seconds per document, almost all of it the LLM call
+- **Decision check:** tested with LLM answers that applied the thresholds wrongly or returned invalid JSON. The code's decision was shown every time, with an explanation that matches it
+- **Fixes from testing:** in one run the LLM listed problems for a document it approved, so approvals now get a fixed explanation built in code. Several uploads in a row are each added to memory cleanly
+- **Fallback:** if Ollama isn't running, or the LLM is switched off in the sidebar, the page still shows the classifier's decision with an explanation built in code
+
+**Run the agent:**
+
+Requirements: Python 3.10 or newer, and [Ollama](https://ollama.com/download) (llama3.1 is about 5 GB).
+
+```bash
+# 1. Download the LLM (once)
+ollama pull llama3.1
+
+# 2. Install the Python packages
+cd ai_agent
+python -m venv .venv
+.venv\Scripts\activate             # macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+
+# 3. Start the app (opens http://localhost:8501)
+streamlit run app.py
+```
+
+Upload one or more documents, click **Verify**, then ask follow-up questions in the chat box. Open **How the agent got this** under a result to see each step, its timing and the top features. **New conversation** in the sidebar clears the chat memory; the usage log is kept.
+
+| Other ways to run it | What it does |
+|---|---|
+| `python fraud_tool.py doc.png` | Classifier only, no LLM: prints the decision, p(fake) and top features as JSON |
+| `python agent.py doc.png` | The agent checks one document from the command line |
+| `python agent.py --chat` | Command-line chat with memory: paste an image path or ask a question |
+| `python agent.py --model qwen2.5:3b doc.png` | A smaller Ollama model for a low-memory laptop (also settable in the app's sidebar) |
+
+Settings: set `ADD_TRAINING_NOISE=0` for images that already have the training noise (for example from the notebook's `final_sample` folder), and `FRAUD_MODEL=path/to/bundle.joblib` to use another model bundle. Tested with Python 3.13, scikit-learn 1.9.1, LightGBM 4.7.0, LangChain 1.5, LangGraph 1.2, langchain-ollama 1.1 and Streamlit 1.67.
+
+| Problem | Fix |
+|---|---|
+| `Connection refused` or "LLM unavailable" | Ollama isn't running: open the Ollama app or run `ollama serve` |
+| `model "llama3.1" not found` | Run `ollama pull llama3.1` |
+| `ModuleNotFoundError` | Activate the virtual environment and rerun `pip install -r requirements.txt` |
+| `Expected 295 features` | `fraud_features.py` no longer matches the notebook; copy the new `extract_features` code from it |
+
+---
+
 ## 💬 Discussion and Reflection
 
 **What worked**
@@ -157,6 +220,8 @@ ROC-AUC is 0.99. At 0.2 the confusion matrix is 114 genuine passed, 6 false alar
 3. Run all cells from top to bottom
 4. To try your own image, run section 9 and pass the image path to `predict_image`
 
+**Run the AI agent:** see [AI Agent](#-ai-agent) above.
+
 **To get the code locally (optional):**
 ```bash
 git clone https://github.com/Break-Through-Tech/Telecom-2B-classification-and-fraud-detection-for-sensitive-documents.git
@@ -179,16 +244,31 @@ pip install -r requirements.txt
 
 `ai_agent/fraud_model_v2.joblib`: the exported LightGBM model, with its 0.2 cutoff and the agent's approve (0.057) and reject (0.718) thresholds.
 
+`ai_agent/` (the AI agent):
+- `app.py`: the Streamlit page: upload, verify, decision card, "How the agent got this" steps, follow-up chat
+- `agent.py`: `verify_once` (one LLM call plus the threshold check), `remember` (adds a result to the chat memory), `build_agent` (LangChain `create_agent` with Ollama, memory and the `documents_checked` and `earlier_document` tools)
+- `fraud_tool.py`: `features_from_path`, `classify_features`, `decide` (the thresholds) and `log_result` (the usage log)
+- `fraud_features.py`: the notebook's 295-feature extraction. `feature_info.py`: names and plain-language descriptions of the features, and the top 3 for each document
+
 ---
 
 ## 📁 Repository Structure
 
 ```
-├── ai_agent/            # model bundle (fraud_model_v2.joblib) for the AI agent
+├── ai_agent/                # the AI agent (see AI Agent above)
+│   ├── app.py                   # Streamlit GUI
+│   ├── agent.py                 # LangChain + Ollama agent, memory, one-call verification
+│   ├── fraud_tool.py            # features -> LightGBM -> APPROVE / HUMAN_REVIEW / REJECT, usage log
+│   ├── fraud_features.py        # the notebook's 295 features
+│   ├── feature_info.py          # feature descriptions, top features per document
+│   ├── fraud_model_v2.joblib    # exported LightGBM model and thresholds
+│   └── requirements.txt
 ├── data/
+├── images/                  # README figures
 ├── notebooks/
-│   ├── 600-samples-wv-rus-grc.ipynb   # extracts the 600-image sample
-│   └── binary_classification.ipynb    # final binary classifier
+│   ├── 600-samples-wv-rus-grc.ipynb       # extracts the 600-image sample
+│   ├── binary_classification.ipynb        # final binary classifier
+│   └── Telecom_2B_agent_prep_Kasish.ipynb # agent prep: thresholds, export, Colab agent demo
 ├── requirements.txt
 └── README.md
 ```

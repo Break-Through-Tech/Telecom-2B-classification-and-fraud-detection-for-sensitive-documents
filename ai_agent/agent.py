@@ -78,6 +78,32 @@ Reply with JSON only, with these keys:
 Only use numbers that appear in the input."""
 
 
+def code_reason(result):
+    """A plain explanation built in code from the classifier result. Used when the LLM is off or unreachable,
+    when its decision disagrees with the threshold check, and for every APPROVE (so an approval never lists
+    problems, which llama3.1 did on Dec 8)."""
+    p, t = result["probability_fake"], result["thresholds"]
+    seen = []
+    for f in result.get("top_features", []):
+        if f["user"] not in seen:
+            seen.append(f["user"])
+    unusual = "; ".join(seen) if seen else "no single area stood out"
+    if result["decision"] == "APPROVE":
+        return (f"No strong signs of editing were found. The fake probability ({p:.1%}) is below the "
+                f"approve threshold ({t['approve_below']:.1%}).")
+    if result["decision"] == "REJECT":
+        return (f"This document is likely edited: the fake probability ({p:.1%}) is above the reject "
+                f"threshold ({t['reject_above']:.1%}). What looked unusual: {unusual}.")
+    return (f"A person should check this document: the fake probability ({p:.1%}) is between the approve "
+            f"({t['approve_below']:.1%}) and reject ({t['reject_above']:.1%}) thresholds. "
+            f"What looked unusual: {unusual}.")
+
+
+def code_reason_technical(result):
+    feats = ", ".join(f"{f['name']} (+{f['contribution']})" for f in result.get("top_features", []))
+    return (f"p(fake) = {result['probability_fake']}; top contributions toward fake: {feats or 'none'}.")
+
+
 def verify_once(model_name, result):
     """One LLM call -> (answer dict, Ollama metrics). The code's decision is a check:
     if the LLM applies the thresholds wrongly, the code's decision is used and the mismatch is flagged."""
@@ -97,6 +123,14 @@ def verify_once(model_name, result):
     out["llm_decision"] = llm_decision
     out["decision"] = code_decision
     out["decision_checked"] = llm_decision == code_decision      # False = LLM misapplied the thresholds
+    # The explanation must match the decision that is shown. If the LLM misapplied the thresholds, its text
+    # was written for the wrong decision, so the code's explanation is used instead (and flagged in the GUI).
+    out["reason_replaced"] = (not out["decision_checked"] or code_decision == "APPROVE"
+                              or not str(out.get("reason_user", "")).strip())
+    if out["reason_replaced"]:
+        out["reason_user"] = code_reason(result)
+    if not out["decision_checked"] or not str(out.get("reason_technical", "")).strip():
+        out["reason_technical"] = code_reason_technical(result)
     meta = msg.response_metadata or {}
     metrics = {"llm_s": round(llm_s, 3),
                "ollama_total_s": round(meta.get("total_duration", 0) / 1e9, 3),
@@ -109,9 +143,12 @@ def remember(agent, thread_id, name, result, answer):
     summary = {"file": name, "decision": answer["decision"], "probability_fake": result["probability_fake"],
                "top_features": [f["user"] for f in result["top_features"]],
                "reason": answer.get("reason_user", "")}
+    # as_node="model": record it as the model's own finished answer, so the thread is left with nothing
+    # pending and several uploads in a row are each added cleanly
     agent.update_state({"configurable": {"thread_id": thread_id}},
                        {"messages": [HumanMessage(f"A customer uploaded '{name}'. Verify it."),
-                                     AIMessage(json.dumps(summary))]})
+                                     AIMessage(json.dumps(summary))]},
+                       as_node="model")
 
 
 # STEP 2 -> STEP 5 hand-off for the GUI: the app extracts features first and stores them here,
