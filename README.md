@@ -181,8 +181,7 @@ This project is licensed under the [MIT License](LICENSE). [Confirm with the Cha
 
 ## 📄 References
 
-- [IDNet dataset (Kaggle mirror)](https://www.kaggle.com/datasets/chitreshkr/idnet-identity-document-analysis)
-- [IDNet paper (arXiv)](https://arxiv.org/abs/2408.01690)
+- [IDNet dataset on Kaggle](https://www.kaggle.com/datasets/chitreshkr/idnet-identity-document-analysis): the partial copy provided in the challenge overview. Our 600-image sample was taken from it.
 
 ---
 
