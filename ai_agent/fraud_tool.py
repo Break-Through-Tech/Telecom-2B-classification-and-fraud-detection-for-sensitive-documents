@@ -165,8 +165,10 @@ def usage_summary(minutes=60):
     by = {}
     for r in rows:
         by[r[0]] = by.get(r[0], 0) + 1
+    avg = sum(r[1] for r in rows) / len(rows) if rows else None
     return {"minutes": minutes, "documents": len(rows), "by_decision": by,
-            "avg_seconds_per_document": round(sum(r[1] for r in rows) / len(rows), 2) if rows else None,
+            "avg_seconds_per_document": round(avg, 2) if avg else None,     # latency (DJ item 2)
+            "documents_per_minute": round(60 / avg, 2) if avg else None,     # throughput (DJ item 2)
             "list": [{"time": r[2], "file": r[3], "decision": r[0], "probability_fake": r[4]}
                      for r in rows[-20:]]}       # the 20 most recent, so the agent can name them
 

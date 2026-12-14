@@ -175,7 +175,7 @@ def classify_document(document_id: str) -> str:
 @tool
 def documents_checked(minutes: int = 60) -> str:
     """Count and list the documents checked in the last `minutes` minutes: total, count by decision,
-    average time per document, and the most recent documents (file name, decision, time). Use for questions
+    average time per document (latency), documents per minute (throughput), and the most recent documents (file name, decision, time). Use for questions
     like 'how many documents were checked in the last hour?' or 'which documents did we check?'."""
     return json.dumps(usage_summary(int(minutes)))
 

@@ -148,7 +148,7 @@ upload -> 295 features -> LightGBM p(fake) + top 3 features -> thresholds decide
 
 **Results:**
 - **Thresholds:** chosen on out-of-fold predictions for the 960 development images (notebook section 10) so that at most 1% of genuine documents are auto-rejected and at most 2% of fakes are auto-approved. Everything in between goes to a person
-- **Speed (laptop, llama3.1 on Ollama):** feature extraction and the classifier take under a second per document. The full flow took 36 to 54 seconds per document, almost all of it the LLM call
+- **Speed (laptop, llama3.1 on Ollama):** feature extraction and the classifier take under a second per document. The full flow took 36 to 54 seconds per document (about 1 to 1.7 documents per minute), almost all of it the LLM call. Each result shows the time per stage, and the agent reports average latency and documents per minute from the usage log
 - **Decision check:** tested with LLM answers that applied the thresholds wrongly or returned invalid JSON. The code's decision was shown every time, with an explanation that matches it
 - **Fixes from testing:** in one run the LLM listed problems for a document it approved, so approvals now get a fixed explanation built in code. Several uploads in a row are each added to memory cleanly
 - **Fallback:** if Ollama isn't running, or the LLM is switched off in the sidebar, the page still shows the classifier's decision with an explanation built in code
