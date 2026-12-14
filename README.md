@@ -293,6 +293,7 @@ pip install -r requirements.txt
 3. Use more data and stronger features: grow past 1,200 images and target pasted edits like copy-move and splice
 4. Test on real forged documents: add more countries and document types, and pilot with human review
 5. Upgrade the AI agent: two LLM calls (one picks the classifier, one explains), and long-term memory with manager and client views
+6. Scale the agent: for thousands of uploads per second, extract features in parallel workers, call the LLM asynchronously, and move the usage log to a database, while tracking latency against service-level targets
 
 ---
 
