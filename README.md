@@ -37,7 +37,7 @@ Machine learning model that detects tampered identity documents (passports, driv
 2. An autonomous AI agent built around the classifier (October)
 3. Multi-class classification of the tampering type (November): not completed; listed under recommendations
 
-**Impact:** Automated fraud detection reduces manual review and helps stop identity fraud during account sign-up and verification.
+**Impact:** For a telecom company like Verizon, fraudulent identity documents are used to open new accounts and order devices. Automated screening reduces manual review, speeds up legitimate sign-ups, and routes uncertain cases to a person.
 
 ---
 
@@ -59,9 +59,16 @@ Machine learning model that detects tampered identity documents (passports, driv
 - **Overfitting and real uploads:** blur and noise made the model overfit, and clean uploads were flagged until they were prepared like the training images
 - **AI agent, who decides?:** a local LLM could not be trusted to approve or reject, so score thresholds in code decide and the LLM only explains
 
-**Visualizations:**
-<!-- Add images saved in /images -->
-![Sample genuine vs tampered documents](images/sample_documents.png)
+**EDA insights:**
+- The three document types differ in format: driver's licenses are PNG, national IDs and passports are JPEG. JPEG-based features (ELA, JPEG grid) carry less signal on PNG images
+- Document types are perfectly balanced at 200 each, and the tampering methods at 120 each, so no class weighting was needed
+- The same generated face photo appears on several documents, so we checked that face reuse doesn't inflate results
+
+**Figure 1.** Genuine samples: a West Virginia driver's license, a Russian national ID and a Greek passport.
+![Genuine samples from each document type](images/sample_documents.png)
+
+**Figure 2.** A genuine image (left) next to its tampered copy (right) for the five tampering methods. The edits are blended with soft edges, so they are hard to see by eye.
+![Genuine vs tampered, by tampering method](images/tampering_methods.png)
 
 ---
 
@@ -79,6 +86,12 @@ Machine learning model that detects tampered identity documents (passports, driv
 - 5-fold cross-validation on the 960 development images, plus a held-out 240-image test set
 - Metrics: accuracy, precision, recall, F1 and ROC-AUC, with a focus on **recall for the tampered class**
 - The 0.2 cutoff was chosen on out-of-fold development predictions as the highest cutoff that misses at most 6% of fakes
+
+**Why these choices:**
+- **Handcrafted forensic features instead of a CNN:** with 600 source images, a neural network would likely overfit, and features such as ELA and noise residuals target the traces editing leaves behind and are easy to explain
+- **Gradient-boosted trees (LightGBM):** best CV accuracy of the 13 models, fast to train, and works well on 295 tabular features
+- **Grouped folds and a held-out test set:** a source's genuine and fake images stay in the same fold so the model can't match a fake to its own original
+- **Cutoff chosen on development data only:** the test set is used once, for the final numbers
 
 ---
 
@@ -115,26 +128,56 @@ ROC-AUC is 0.99. At 0.2 the confusion matrix is 114 genuine passed, 6 false alar
 
 ---
 
+## 💬 Discussion and Reflection
+
+**What worked**
+- Applying noise evenly to genuine and fake images removed a shortcut the model had learned
+- Boosted trees on ELA-based features gave the best results, and top-30 features did as well as all 295
+- Choosing the cutoff on development data cut missed fakes from 14 to 7 on the test set
+
+**What didn't**
+- An earlier version added noise only to fakes, and the model learned "noisy means fake"
+- Lowering the cutoff for all 13 models was unfair: it was tuned for LightGBM, and other models' scores sit on different scales
+- A local LLM could not be trusted to approve or reject, so thresholds in code make the decision
+- Clean uploads were flagged until they were prepared like the training images
+
+**Why:** the fakes are synthetic and are recompressed during generation, so some of the model's strength comes from how the generator works. Real forgeries may look different.
+
+---
+
 ## 👩🏽‍💻 Setup and Installation
 
+**Requirements:** Google Colab. The classifier notebook installs `opencv-python==5.1.0`, `scikit-learn==1.6.1` and `lightgbm==4.6.0` in its first cell.
+
+**Getting the data:** download the IDNet sample from Kaggle (link under References). `notebooks/600-samples-wv-rus-grc.ipynb` extracts the 600-image sample used here.
+
+**Run the project:**
+1. Run `notebooks/600-samples-wv-rus-grc.ipynb` on Kaggle to create the sample
+2. Open `notebooks/binary_classification.ipynb` in Colab and upload the sample zip as `raw_sample.zip`
+3. Run all cells from top to bottom
+4. To try your own image, run section 9 and pass the image path to `predict_image`
+
+**To get the code locally (optional):**
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Break-Through-Tech/Telecom-2B-classification-and-fraud-detection-for-sensitive-documents.git
 cd Telecom-2B-classification-and-fraud-detection-for-sensitive-documents
-
-# 2. Create a virtual environment
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-
-# 3. Install dependencies
 pip install -r requirements.txt
 ```
 
-**Getting the data:** download the IDNet sample from Kaggle (link under References). `notebooks/600-samples-wv-rus-grc.ipynb` extracts the 600-image sample used here. 
+---
 
-**Run the project:**
-1. Run `notebooks/600-samples-wv-rus-grc.ipynb` to create the sample
-2. In Colab, upload the sample zip as `raw_sample.zip` and run `notebooks/binary_classification.ipynb` from top to bottom
+## 🔑 Code Highlights
+
+`notebooks/binary_classification.ipynb` (Colab):
+- `make_fake(img, donor, kind)`: creates one tampered copy using `rotation_tamper`, `blur_partial`, `copy_move`, `splice` or `text_tamper`
+- `apply_capture_variation(image, source_id, seed)`: adds Gaussian or Poisson noise, seeded from the image so a genuine image and its fake get identical noise
+- `extract_features(path)`: computes the 295 features (ELA, LBP/HOG, noise, color, JPEG grid, copy-move)
+- Section 7: trains the 13 models. Section 8: evaluates them and picks the cutoff (8.9). Section 9: demo. Section 10: exports the model bundle for the agent
+- `predict_image(path)`: classifies an uploaded image (section 9)
+
+`notebooks/600-samples-wv-rus-grc.ipynb`: extracts the 600-image sample from the Kaggle dataset.
+
+`ai_agent/fraud_model_v2.joblib`: the exported LightGBM model, with its 0.2 cutoff and the agent's approve (0.057) and reject (0.718) thresholds.
 
 ---
 
