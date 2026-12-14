@@ -118,7 +118,7 @@ ROC-AUC is 0.99. At 0.2 the confusion matrix is 114 genuine passed, 6 false alar
 
 **Key findings:**
 - LightGBM gave the best CV accuracy. Accuracy stays about the same at both cutoffs. Lowering the cutoff catches more fakes at the cost of a few more false alarms
-- All of the top 15 features are error-level-analysis (JPEG recompression) statistics, followed by LBP texture and noise features
+- Error-level-analysis (ELA) statistics dominate: 7 of the top 8 features are ELA, and the top 8 features carry 53% of the model's importance. LBP texture and noise features follow
 - CV accuracy is flat (about 94%) from the top 30 features to all 295
 - Partial blur is always caught; splice on driver's licenses is the hardest case (69% in CV)
 - Face photos are reused across documents; grouping folds by face did not lower scores (0.949 vs 0.945)
