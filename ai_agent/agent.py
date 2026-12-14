@@ -57,6 +57,8 @@ conversation started), call earlier_document with its file name, or call documen
 
 Rules: you cannot see the images. Only use numbers that appear in tool results. When explaining a result, use
 the top features: describe what looked unusual, never guess a physical cause (such as a stain or damage).
+Use the plain-language text of a feature. Give feature names only if the user asks for technical details.
+Feature contributions are model scores, not percentages: never write them with a % sign.
 If a tool returns an error, ask the customer to re-upload a clear JPG or PNG photo of the document."""
 
 
